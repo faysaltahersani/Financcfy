@@ -1,0 +1,23 @@
+@import "tailwindcss";
+
+:root {
+  --background: #ffffff;
+  --foreground: #171717;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+
+  /* Financcfy brand teal scale */
+  --color-brand-950: #06282b;
+  --color-brand-900: #0c3b40;
+  --color-brand-800: #14535a;
+  --color-brand-700: #167077;
+  --color-brand-600: #1c8890;
+  --color-brand-100: #e3f2f2;
+  --color-brand-muted: #85acb0;
+  --color-table-head: #e8e9f6;
+}

@@ -1,0 +1,854 @@
+// Financcfy backend schema — mirrors every domain entity in the Next.js
+// frontend (src/components/**/data.ts) field-for-field, with deliberate
+// normalization where the frontend's in-memory mock data papers over things
+// a real database can't: money is Decimal everywhere (the frontend mixes
+// plain numbers, "BDT 1,234.56" strings, and unprefixed strings for the same
+// concept across files); "-" / "" sentinel strings become real NULLs;
+// name-string cross-references (Journal -> Account, Journal -> Customer)
+// become real foreign keys now that every entity has a real id; and the
+// frontend's accidental "Category" name collision (4 unrelated concepts —
+// chart-of-accounts groupings, cash-movement tags, product categories,
+// service categories) is split into 4 real tables. Every such deviation is
+// called out inline. Scope note: this pass models the FULL domain, but only
+// Customer (src/modules/customers) is wired up end to end as the reference
+// implementation — everything else is schema-ready for the next module.
+//
+// This is a single-business deployment (one company's books, multiple
+// logged-in staff via User/Role) — there is no multi-tenant "Business" table.
+// Adding one later means adding a `businessId` FK to the tables below.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "mysql"
+  url      = env("DATABASE_URL")
+}
+
+// ===================================================================
+// Auth / Members (frontend: AddMemberModal.tsx, MembersPage.tsx)
+// A frontend "Member" and a login-capable "User" are the same real-world
+// concept (Member has no id of its own and uses email as its de facto key)
+// — modeled as one table here instead of two that would need syncing.
+// ===================================================================
+
+enum Role {
+  ADMIN
+  ACCOUNTANT
+  VIEWER
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  mobile       String?
+  role         Role     @default(VIEWER)
+  active       Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  invitationsSent Invitation[]   @relation("InvitedBy")
+  refreshTokens   RefreshToken[]
+
+  @@map("users")
+}
+
+enum InvitationStatus {
+  PENDING
+  CANCELLED
+}
+
+model Invitation {
+  id          String           @id @default(cuid())
+  email       String?
+  mobile      String
+  role        Role
+  status      InvitationStatus @default(PENDING)
+  invitedById String
+  invitedBy   User             @relation("InvitedBy", fields: [invitedById], references: [id])
+  invitedAt   DateTime         @default(now())
+  resentAt    DateTime?
+  cancelledAt DateTime?
+
+  @@map("invitations")
+}
+
+/// Lets a refresh token be revoked (logout, password change, theft
+/// detection) instead of merely expiring — not present in the frontend
+/// mock, but a real JWT+cookie auth system needs it.
+model RefreshToken {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@map("refresh_tokens")
+}
+
+/// Distinct from User on purpose (per the frontend's own code comment):
+/// tracks who expenses/deliveries are attributed to, not who can log in.
+model Employee {
+  id          String  @id @default(cuid())
+  name        String
+  designation String?
+  mobile      String?
+  email       String?
+
+  @@map("employees")
+}
+
+// ===================================================================
+// Projects (frontend: projects/data.ts) — referenced elsewhere only by
+// free-text name (and inconsistently cased: "QURBANI" vs "Qurbani"). Now
+// a real id; name stays unique so existing string references still resolve.
+// ===================================================================
+
+model Project {
+  id          String   @id @default(cuid())
+  name        String   @unique
+  description String?  @db.Text
+  startDate   DateTime
+  active      Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  customers            Customer[]
+  suppliers            Supplier[]
+  journalEntries       JournalEntry[]
+  purchaseTransactions PurchaseTransaction[]
+
+  @@map("projects")
+}
+
+// ===================================================================
+// Reference / picklist tables (small, mostly-static lists the frontend
+// hardcodes or keeps in a createListStore)
+// ===================================================================
+
+model Currency {
+  code      String   @id // e.g. "BDT" — the code IS the natural key
+  rate      Decimal  @db.Decimal(18, 6) // exchange rate vs. the base currency
+  createdAt DateTime @default(now())
+
+  customers Customer[]
+  suppliers Supplier[]
+
+  @@map("currencies")
+}
+
+model TaxRate {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  rate      Decimal  @db.Decimal(5, 2) // percentage, e.g. 15.00
+  createdAt DateTime @default(now())
+
+  customers Customer[]
+  suppliers Supplier[]
+
+  @@map("tax_rates")
+}
+
+model PriceList {
+  id   String @id @default(cuid())
+  name String @unique
+
+  customers Customer[]
+
+  @@map("price_lists")
+}
+
+model DeliveryMethod {
+  id   String @id @default(cuid())
+  name String @unique
+
+  shipments Shipment[]
+
+  @@map("delivery_methods")
+}
+
+model PaymentMode {
+  id   String @id @default(cuid())
+  name String @unique
+
+  @@map("payment_modes")
+}
+
+model PaymentTerm {
+  id   String @id @default(cuid())
+  name String @unique
+  days Int
+
+  @@map("payment_terms")
+}
+
+// ===================================================================
+// Customers & Suppliers (frontend: customers/data.ts, suppliers/data.ts)
+// Field-for-field mirror. Deviations: money/enum typing throughout; the
+// frontend's inconsistent "-" (Customer) vs "" (Supplier) unset-sentinels
+// both become real NULLs; project/currency/taxRate go from name-string
+// matching to real foreign keys.
+// ===================================================================
+
+enum TaxTreatment {
+  TAXABLE
+  TAX_EXEMPT
+}
+
+model Customer {
+  id                String       @id @default(cuid())
+  slug              String       @unique
+  customerNo        String       @unique
+  displayName       String
+  legalName         String?
+  mobile            String?
+  email             String?
+  active            Boolean      @default(true)
+  currencyCode      String?
+  currency          Currency?    @relation(fields: [currencyCode], references: [code])
+  projectId         String?
+  project           Project?     @relation(fields: [projectId], references: [id])
+  // Business info tab
+  company           String?
+  phone             String?
+  website           String?
+  other             String?
+  // Customer address tab
+  country           String?
+  addressLine1      String?
+  addressLine2      String?
+  city              String?
+  state             String?
+  postcode          String?
+  // Price list / Notes / Tax info / Language tabs
+  priceListId       String?
+  priceList         PriceList?   @relation(fields: [priceListId], references: [id])
+  notes             String?      @db.Text
+  taxTreatment      TaxTreatment @default(TAXABLE)
+  taxRateId         String?
+  taxRate           TaxRate?     @relation(fields: [taxRateId], references: [id])
+  taxRegistrationNo String?
+  language          String       @default("English")
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  attachments       Attachment[]
+  salesTransactions SalesTransaction[]
+  journalEntries    JournalEntry[]
+  shipments         Shipment[]
+  recurringInvoices RecurringInvoice[]
+
+  @@index([projectId])
+  @@map("customers")
+}
+
+model Supplier {
+  id                String       @id @default(cuid())
+  slug              String       @unique
+  displayName       String
+  fullName          String?
+  mobile            String?
+  email             String?
+  active            Boolean      @default(true)
+  currencyCode      String?
+  currency          Currency?    @relation(fields: [currencyCode], references: [code])
+  projectId         String?
+  project           Project?     @relation(fields: [projectId], references: [id])
+  // Business info tab
+  company           String?
+  phone             String?
+  businessId        String? // the SUPPLIER's own registration/BIN number (scalar field, unrelated to multi-tenancy)
+  website           String?
+  other             String?
+  // Supplier address tab
+  country           String?
+  addressLine1      String?
+  addressLine2      String?
+  city              String?
+  state             String?
+  postcode          String?
+  // Notes / Tax info / Language tabs
+  notes             String?      @db.Text
+  taxTreatment      TaxTreatment @default(TAXABLE)
+  taxRateId         String?
+  taxRate           TaxRate?     @relation(fields: [taxRateId], references: [id])
+  taxRegistrationNo String?
+  language          String       @default("English")
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
+
+  attachments          Attachment[]
+  purchaseTransactions PurchaseTransaction[]
+  journalEntries       JournalEntry[]
+
+  @@index([projectId])
+  @@map("suppliers")
+}
+
+/// Unifies CustomerAttachment/SupplierAttachment (byte-identical types in
+/// the frontend). Exactly one of customerId/supplierId is set — enforced in
+/// the service layer, since MySQL/Prisma has no native polymorphic-owner
+/// constraint. Stores a storage-adapter key/URL, not a base64 data: URL.
+model Attachment {
+  id         String    @id @default(cuid())
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  supplierId String?
+  supplier   Supplier? @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  filename   String
+  mimeType   String
+  size       Int
+  storageKey String
+  url        String    @db.Text
+  createdAt  DateTime  @default(now())
+
+  @@index([customerId])
+  @@index([supplierId])
+  @@map("attachments")
+}
+
+// ===================================================================
+// Chart of Accounts & Journal (frontend: chart-of-accounts/data.ts,
+// journal/data.ts). Deviation: LeafAccount.balance was a hand-maintained
+// running total in the frontend (mutated on every save/delete) — here it's
+// intentionally NOT a stored column; compute it by summing JournalLine
+// debits/credits for the account (see the frontend inventory's own note
+// that a real schema "should probably compute this via aggregation").
+// JournalRow.account (a name string matched against LeafAccount.name) and
+// JournalEntry.contact (a name string matched against Customer/Supplier)
+// both become real foreign keys.
+// ===================================================================
+
+enum AccountNormalBalance {
+  DEBIT
+  CREDIT
+}
+
+model AccountType {
+  id         String               @id @default(cuid())
+  key        String               @unique // "assets" | "liabilities" | "equity" | "income" | "expense"
+  name       String
+  normalSide AccountNormalBalance
+  codeMin    Int
+  codeMax    Int
+
+  categories AccountCategory[]
+
+  @@map("account_types")
+}
+
+model AccountCategory {
+  id            String      @id @default(cuid())
+  accountTypeId String
+  accountType   AccountType @relation(fields: [accountTypeId], references: [id])
+  name          String
+  codeMin       Int
+  codeMax       Int
+
+  accounts Account[]
+
+  @@index([accountTypeId])
+  @@map("account_categories")
+}
+
+model Account {
+  id             String          @id @default(cuid())
+  categoryId     String
+  category       AccountCategory @relation(fields: [categoryId], references: [id])
+  name           String
+  code           Int             @unique
+  detailType     String
+  openingBalance Decimal         @default(0) @db.Decimal(14, 2)
+  asOfDate       DateTime
+  active         Boolean         @default(true)
+  parentId       String?
+  parent         Account?        @relation("AccountToSubaccount", fields: [parentId], references: [id])
+  subaccounts    Account[]       @relation("AccountToSubaccount")
+
+  journalLines JournalLine[]
+
+  @@index([categoryId])
+  @@index([parentId])
+  @@map("accounts")
+}
+
+model JournalEntry {
+  id         String    @id @default(cuid())
+  date       DateTime
+  // Free-text source label ("Invoice", "Payment", "Journal entry", ...) —
+  // kept flexible on purpose: journal entries can originate from many
+  // transaction kinds, matching the frontend's own unconstrained usage.
+  type       String
+  no         String
+  customerId String?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+  supplierId String?
+  supplier   Supplier? @relation(fields: [supplierId], references: [id])
+  projectId  String?
+  project    Project?  @relation(fields: [projectId], references: [id])
+  createdAt  DateTime  @default(now())
+
+  lines JournalLine[]
+
+  @@index([customerId])
+  @@index([supplierId])
+  @@index([projectId])
+  @@map("journal_entries")
+}
+
+model JournalLine {
+  id             String       @id @default(cuid())
+  journalEntryId String
+  journalEntry   JournalEntry @relation(fields: [journalEntryId], references: [id], onDelete: Cascade)
+  accountId      String
+  account        Account      @relation(fields: [accountId], references: [id])
+  description    String?
+  debit          Decimal      @default(0) @db.Decimal(14, 2)
+  credit         Decimal      @default(0) @db.Decimal(14, 2)
+
+  @@index([journalEntryId])
+  @@index([accountId])
+  @@map("journal_lines")
+}
+
+// ===================================================================
+// Products & Services (frontend: products-services/*). Deviations:
+// category goes from hardcoded/duplicated string maps to real tables;
+// Product.stock ("31 bottle") splits into quantity + unit; Service no
+// longer overloads salesPrice to also mean "hourly rate".
+// ===================================================================
+
+enum ProductType {
+  TRACKABLE
+  NON_TRACKABLE
+}
+
+model ProductCategory {
+  id   String @id @default(cuid())
+  name String @unique
+
+  products Product[]
+
+  @@map("product_categories")
+}
+
+model Product {
+  id          String           @id @default(cuid())
+  name        String
+  type        ProductType
+  categoryId  String?
+  category    ProductCategory? @relation(fields: [categoryId], references: [id])
+  stockQty    Decimal?         @db.Decimal(12, 2)
+  stockUnit   String?
+  returnable  Boolean          @default(false)
+  costPrice   Decimal          @db.Decimal(14, 2)
+  salesPrice  Decimal          @db.Decimal(14, 2)
+  taxExcluded Boolean          @default(false)
+  imageKey    String?
+  imageUrl    String?          @db.Text
+  createdAt   DateTime         @default(now())
+
+  lineItems LineItem[]
+
+  @@index([categoryId])
+  @@map("products")
+}
+
+enum BillingType {
+  HOURLY
+  FIXED_PRICE
+}
+
+model ServiceCategory {
+  id   String @id @default(cuid())
+  name String @unique
+
+  services Service[]
+
+  @@map("service_categories")
+}
+
+model Service {
+  id          String           @id @default(cuid())
+  name        String
+  categoryId  String?
+  category    ServiceCategory? @relation(fields: [categoryId], references: [id])
+  billingType BillingType
+  costPrice   Decimal          @db.Decimal(14, 2)
+  salesPrice  Decimal?         @db.Decimal(14, 2) // fixed-price billing
+  hourlyRate  Decimal?         @db.Decimal(14, 2) // hourly billing — own field, not overloaded onto salesPrice
+  imageKey    String?
+  imageUrl    String?          @db.Text
+  createdAt   DateTime         @default(now())
+
+  lineItems LineItem[]
+
+  @@index([categoryId])
+  @@map("services")
+}
+
+/// Neither SalesTransaction nor PurchaseTransaction has line items in the
+/// frontend today (flagged in the inventory as a gap) — a real invoicing
+/// backend needs them, so they're added here for the future Sales/Purchases
+/// modules to use; exactly one of productId/serviceId is set per line.
+model LineItem {
+  id                    String               @id @default(cuid())
+  salesTransactionId    String?
+  salesTransaction      SalesTransaction?    @relation(fields: [salesTransactionId], references: [id], onDelete: Cascade)
+  purchaseTransactionId String?
+  purchaseTransaction   PurchaseTransaction? @relation(fields: [purchaseTransactionId], references: [id], onDelete: Cascade)
+  productId             String?
+  product               Product?             @relation(fields: [productId], references: [id])
+  serviceId             String?
+  service               Service?             @relation(fields: [serviceId], references: [id])
+  description           String?
+  quantity              Decimal              @default(1) @db.Decimal(12, 2)
+  unitPrice             Decimal              @db.Decimal(14, 2)
+  total                 Decimal              @db.Decimal(14, 2)
+
+  @@index([salesTransactionId])
+  @@index([purchaseTransactionId])
+  @@map("line_items")
+}
+
+// ===================================================================
+// Sales (frontend: sales/SalesPage.tsx, ShipmentList.tsx, PackageList.tsx,
+// RecurringsList.tsx). The frontend uses one flat polymorphic row for
+// Estimate/SalesOrder/Invoice/Payment/SalesReceipt/CreditNote/SalesReturn;
+// kept as one table with a `type` enum here too (that part isn't a modeling
+// accident — it's genuinely one ledger), but customer/status/money are
+// tightened to real FK/enum/Decimal.
+// ===================================================================
+
+enum SalesTransactionType {
+  ESTIMATE
+  SALES_ORDER
+  INVOICE
+  PAYMENT
+  SALES_RECEIPT
+  CREDIT_NOTE
+  SALES_RETURN
+}
+
+enum SalesStatus {
+  PARTIAL_PAID
+  CLOSED
+  PAID
+  OVERDUE_PARTIAL
+  OVERDUE
+  CONFIRMED
+}
+
+model SalesTransaction {
+  id          String               @id @default(cuid())
+  date        DateTime
+  type        SalesTransactionType
+  no          String
+  customerId  String
+  customer    Customer             @relation(fields: [customerId], references: [id])
+  dueDate     DateTime?
+  status      SalesStatus
+  balance     Decimal              @db.Decimal(14, 2)
+  amount      Decimal              @db.Decimal(14, 2)
+  // Self-referencing: a Payment applies-to an Invoice, an Invoice has
+  // payments-applied — replaces the frontend's no/date/amount-copy linkage.
+  appliedToId String?
+  appliedTo   SalesTransaction?    @relation("SalesApplication", fields: [appliedToId], references: [id])
+  payments    SalesTransaction[]   @relation("SalesApplication")
+  createdAt   DateTime             @default(now())
+
+  lineItems LineItem[]
+
+  // Sales-side type+display-number is scoped per type, not globally unique
+  // (an Invoice #9 and a Payment #9 coexist in the frontend data).
+  @@unique([type, no])
+  @@index([customerId])
+  @@map("sales_transactions")
+}
+
+enum ShipmentStatus {
+  PENDING
+  IN_TRANSIT
+  DELIVERED
+}
+
+model Shipment {
+  id               String          @id @default(cuid())
+  shipmentNo       String          @unique
+  customerId       String?
+  customer         Customer?       @relation(fields: [customerId], references: [id])
+  deliveryMethodId String?
+  deliveryMethod   DeliveryMethod? @relation(fields: [deliveryMethodId], references: [id])
+  trackingNo       String?
+  date             DateTime
+  status           ShipmentStatus  @default(PENDING)
+
+  @@index([customerId])
+  @@map("shipments")
+}
+
+enum RecurringFrequency {
+  WEEKLY
+  MONTHLY
+  YEARLY
+}
+
+model RecurringInvoice {
+  id         String             @id @default(cuid())
+  name       String
+  customerId String
+  customer   Customer           @relation(fields: [customerId], references: [id])
+  amount     Decimal            @db.Decimal(14, 2)
+  frequency  RecurringFrequency
+  nextDate   DateTime
+  active     Boolean            @default(true)
+
+  @@index([customerId])
+  @@map("recurring_invoices")
+}
+
+// ===================================================================
+// Purchases (frontend: purchases/PurchasesPage.tsx). Mirrors the Sales
+// side's shape for the supplier ledger.
+// ===================================================================
+
+enum PurchaseTransactionType {
+  BILL_PAYMENT
+  BILL
+  PURCHASE_ORDER
+  PURCHASE_RECEIVE
+  SUPPLIER_CREDIT
+  BILL_REQUEST
+}
+
+enum PurchaseStatus {
+  OPEN
+  CLOSED
+  PAID
+  RECEIVED
+  PENDING
+  APPROVED
+}
+
+model PurchaseTransaction {
+  id         String                  @id @default(cuid())
+  date       DateTime
+  type       PurchaseTransactionType
+  no         String
+  supplierId String
+  supplier   Supplier                @relation(fields: [supplierId], references: [id])
+  projectId  String?
+  project    Project?                @relation(fields: [projectId], references: [id])
+  dueDate    DateTime?
+  status     PurchaseStatus
+  balance    Decimal                 @db.Decimal(14, 2)
+  amount     Decimal                 @db.Decimal(14, 2)
+  createdAt  DateTime                @default(now())
+
+  lineItems LineItem[]
+
+  @@unique([type, no])
+  @@index([supplierId])
+  @@index([projectId])
+  @@map("purchase_transactions")
+}
+
+// ===================================================================
+// Cash books (frontend: transactions/data.ts + dashboard/CashBookContext.tsx
+// — two independently-evolved shapes for the same entity in the frontend,
+// merged into one here). Deviation: "the main book" gets a real id/flag
+// instead of overloading `slug: null` to mean "the default one".
+// ===================================================================
+
+model CashBook {
+  id               String   @id @default(cuid())
+  slug             String   @unique
+  name             String
+  isMain           Boolean  @default(false)
+  openingBalance   Decimal  @default(0) @db.Decimal(14, 2)
+  contactNumber    String?
+  address          String?  @db.Text
+  logoUrl          String?  @db.Text
+  minCashOutAmount Decimal? @db.Decimal(14, 2)
+  createdAt        DateTime @default(now())
+
+  settings  CashBookSettings?
+  movements CashMovement[]
+
+  @@map("cash_books")
+}
+
+model CashBookSettings {
+  id                    String   @id @default(cuid())
+  cashBookId            String   @unique
+  cashBook              CashBook @relation(fields: [cashBookId], references: [id], onDelete: Cascade)
+  allowDirectCashIn     Boolean  @default(true)
+  allowCreateSubBook    Boolean  @default(true)
+  allowCashInRequest    Boolean  @default(true)
+  enableCashOutApproval Boolean  @default(false)
+  allowAutoAccept       Boolean  @default(false)
+
+  @@map("cash_book_settings")
+}
+
+enum CashDirection {
+  IN
+  OUT
+}
+
+enum CashMovementCategoryType {
+  INCOME
+  EXPENSE
+}
+
+/// Settings' local "Category" concept (Income/Expense tag) — in the
+/// frontend it's defined but never actually linked to a movement; wired
+/// here via a real FK instead.
+model CashMovementCategory {
+  id   String                   @id @default(cuid())
+  name String                   @unique
+  type CashMovementCategoryType
+
+  movements CashMovement[]
+
+  @@map("cash_movement_categories")
+}
+
+model CashMovement {
+  id         String                @id @default(cuid())
+  cashBookId String
+  cashBook   CashBook              @relation(fields: [cashBookId], references: [id])
+  date       DateTime
+  direction  CashDirection
+  amount     Decimal               @db.Decimal(14, 2)
+  categoryId String?
+  category   CashMovementCategory? @relation(fields: [categoryId], references: [id])
+  note       String?               @db.Text
+  createdAt  DateTime              @default(now())
+
+  @@index([cashBookId])
+  @@index([categoryId])
+  @@map("cash_movements")
+}
+
+// ===================================================================
+// Bulk entries (frontend: transactions/bulkEntriesLog.ts) — records import
+// events only (file name, row count, status); the frontend has nowhere to
+// persist the parsed rows either, so neither does this schema yet.
+// ===================================================================
+
+enum BulkEntryStatus {
+  IMPORTED
+  FAILED
+}
+
+model BulkEntryLog {
+  id        String          @id @default(cuid())
+  date      DateTime
+  type      String
+  fileName  String
+  rowCount  Int
+  status    BulkEntryStatus
+  createdAt DateTime        @default(now())
+
+  @@map("bulk_entry_logs")
+}
+
+// ===================================================================
+// Settings (frontend: settings/SettingsPage.tsx `DataSettings`) — a true
+// singleton (one business, one settings row). The service layer always
+// reads/writes id "singleton"; enforced there since Prisma has no native
+// max-one-row constraint.
+// ===================================================================
+
+enum NumberingSystem {
+  INTERNATIONAL
+  INDIAN
+}
+
+enum RoundingType {
+  HALF_CEIL
+  HALF_FLOOR
+  HALF_UP
+  HALF_DOWN
+}
+
+enum VoucherRule {
+  WARNING
+  AUTO_ASSIGN
+}
+
+enum FiscalYearStartMonth {
+  JANUARY
+  APRIL
+  JULY
+  OCTOBER
+}
+
+model Settings {
+  id                   String          @id @default("singleton")
+  tableRows            Int             @default(25)
+  numberingSystem      NumberingSystem @default(INTERNATIONAL)
+  decimalPlaces        Int             @default(2)
+  roundingType         RoundingType    @default(HALF_UP)
+  dateFormat           String          @default("dd/MM/yyyy")
+  editDeletionPeriod   Int             @default(30)
+  voucherRule          VoucherRule     @default(WARNING)
+  allowNegativeBalance Boolean         @default(false)
+  lowBalanceWarning    Decimal         @default(0) @db.Decimal(14, 2)
+
+  // Notifications
+  notifyNewInvoice      Boolean @default(true)
+  notifyPaymentReceived Boolean @default(true)
+  notifyLowBalance      Boolean @default(true)
+  notifyOverdueInvoice  Boolean @default(true)
+  notifyNewBill         Boolean @default(true)
+  notifyBillDue         Boolean @default(true)
+  notifyMemberJoined    Boolean @default(true)
+  notifyViaSms          Boolean @default(false)
+
+  // Business
+  businessName     String               @default("")
+  businessIndustry String               @default("")
+  businessAddress  String?              @db.Text // MySQL forbids a DEFAULT on TEXT columns; nullable stands in for "unset" instead
+  businessPhone    String               @default("")
+  businessEmail    String               @default("")
+  businessTaxId    String               @default("")
+  fiscalYearStart  FiscalYearStartMonth @default(JANUARY)
+
+  // Contacts
+  contactAutoNumber      Boolean @default(true)
+  contactNumberPrefix    String  @default("")
+  contactRequireEmail    Boolean @default(false)
+  contactDefaultCurrency String  @default("BDT")
+
+  // Email
+  emailFromName        String  @default("")
+  emailReplyTo         String  @default("")
+  emailAutoSendInvoice Boolean @default(false)
+  emailFooter          String? @db.Text // MySQL forbids a DEFAULT on TEXT columns; nullable stands in for "unset" instead
+
+  // Sms
+  smsSenderId          String  @default("")
+  smsAutoSendReminders Boolean @default(false)
+  smsAutoSendReceipts  Boolean @default(false)
+
+  // Doc customization
+  docShowLogo      Boolean @default(true)
+  docPrimaryColor  String  @default("#0f766e")
+  docInvoicePrefix String  @default("INV-")
+  docNextInvoiceNo Int     @default(1)
+  docFooterNote    String? @db.Text // MySQL forbids a DEFAULT on TEXT columns; nullable stands in for "unset" instead
+
+  // Currency
+  baseCurrency String @default("BDT")
+
+  updatedAt DateTime @updatedAt
+
+  @@map("settings")
+}
